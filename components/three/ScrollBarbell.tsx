@@ -7,6 +7,7 @@ import {
   usePlateGeometry,
   usePlateMaterials,
   usePlatePhotoTexture,
+  useBarTexture,
 } from "./plate";
 
 const PLATE_RADIUS = 0.38;
@@ -15,30 +16,6 @@ const PLATE_DEPTH = 0.16;
 // grudadas umas nas outras, sem vão entre elas.
 const HANDLE_HALF_LENGTH = 0.55;
 const SLEEVE_RADIUS = 0.085;
-
-// Textura real da barra (foto), repetida ao redor da circunferência —
-// vende o brilho cromado e o serrilhado de verdade em vez de cor lisa.
-function useBarTexture(url: string, repeatX: number, repeatY: number) {
-  const [texture, setTexture] = useState<THREE.Texture | null>(null);
-
-  useEffect(() => {
-    const loader = new THREE.TextureLoader();
-    let disposed = false;
-    loader.load(url, (loaded) => {
-      if (disposed) return;
-      loaded.wrapS = THREE.RepeatWrapping;
-      loaded.wrapT = THREE.RepeatWrapping;
-      loaded.repeat.set(repeatX, repeatY);
-      loaded.colorSpace = THREE.SRGBColorSpace;
-      setTexture(loaded);
-    });
-    return () => {
-      disposed = true;
-    };
-  }, [url, repeatX, repeatY]);
-
-  return texture;
-}
 
 function BarbellShaft({ plateCount }: { plateCount: number }) {
   const chromeMap = useBarTexture("/textures/bar-chrome.png", 4, 1);

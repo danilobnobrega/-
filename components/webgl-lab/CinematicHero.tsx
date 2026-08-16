@@ -1,18 +1,49 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import type { ReactNode, RefObject } from "react";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { Text, ScrollControls, useScroll } from "@react-three/drei";
-import { EffectComposer, Vignette, Noise, wrapEffect } from "@react-three/postprocessing";
-import { BlendFunction, Effect } from "postprocessing";
+import { ScrollControls, useScroll, Environment } from "@react-three/drei";
+import {
+  EffectComposer,
+  Vignette,
+  Noise,
+  Bloom,
+  ChromaticAberration,
+  BrightnessContrast,
+  HueSaturation,
+  wrapEffect,
+} from "@react-three/postprocessing";
+import { BlendFunction, Effect, type ChromaticAberrationEffect } from "postprocessing";
 import * as THREE from "three";
 import PlateParticles from "./PlateParticles";
+import HeroBarbell from "./HeroBarbell";
+import { SECTIONS, SECTION_COUNT } from "./sections";
+import {
+  TimelineContext,
+  sectionFocus,
+  useTimeline,
+  type TimelineState,
+} from "./timeline";
+import HeroContent from "./content/HeroContent";
+import MetodoContent from "./content/MetodoContent";
+import ComoFuncionaContent from "./content/ComoFuncionaContent";
+import DepoimentosContent from "./content/DepoimentosContent";
+import PlanosContent from "./content/PlanosContent";
+import CtaContent from "./content/CtaContent";
 
-// Distância (em unidades de mundo) que a câmera percorre entre a Hero e a
-// segunda cena — não existe "altura de seção" real aqui, é tudo a mesma
-// cena WebGL persistente; rolar a página move a câmera por esse eixo.
-const WORLD_TRAVEL = 6;
-const SCENE_TWO_Y = -WORLD_TRAVEL;
+// Ordem 1:1 com SECTIONS — cada entrada e o conteudo 3D daquele beat da
+// timeline. Mapear por indice (nao por id) mantem a montagem simples; se
+// no futuro uma secao precisar de mais de um "keyframe" de camera, isso
+// muda pra um mapa id->componente.
+const SECTION_CONTENT = [
+  HeroContent,
+  MetodoContent,
+  ComoFuncionaContent,
+  DepoimentosContent,
+  PlanosContent,
+  CtaContent,
+];
 
 // Efeito de distorção customizado: em vez de reamostrar a cena com um
 // deslocamento fixo, a função "mainUv" (nome reconhecido pelo pipeline da
@@ -121,112 +152,208 @@ function MouseDrivenDistortion() {
   return <CursorDistortion ref={effectRef} strength={0.045} />;
 }
 
-function HeroText() {
-  return (
-    <group position={[0, 0, 0]}>
-      <Text
-        position={[0, 1.25, 0]}
-        fontSize={0.09}
-        letterSpacing={0.25}
-        color="#c98a4b"
-        anchorX="center"
-        anchorY="middle"
-      >
-        CONSULTORIA ONLINE — ALTO RENDIMENTO
-      </Text>
-      <Text
-        position={[0, 0.35, 0]}
-        fontSize={0.48}
-        lineHeight={1.05}
-        maxWidth={5.2}
-        textAlign="center"
-        color="#f2ede2"
-        anchorX="center"
-        anchorY="middle"
-        font="/fonts/big-shoulders-800.woff"
-      >
-        TREINE COMO QUEM{"\n"}JÁ CHEGOU NO TOPO.
-      </Text>
-      <Text
-        position={[0, -0.85, 0]}
-        fontSize={0.085}
-        lineHeight={1.4}
-        maxWidth={3.8}
-        textAlign="center"
-        color="#bdb6a8"
-        anchorX="center"
-        anchorY="middle"
-      >
-        Preparação física online para atletas competitivos, guiada por um
-        campeão mundial de powerlifting.
-      </Text>
-    </group>
-  );
+// Efeito de "puxão" de scroll: diferente da distorção do cursor (radial,
+// só sobre a hero), este estica a tela inteira pra fora do centro,
+// proporcional à velocidade do scroll — é o que dá a sensação de a cena
+// anterior sendo "arrastada" pra fora conforme a próxima entra, em vez de
+// um corte seco entre seções.
+const scrollPullFragmentShader = /* glsl */ `
+  uniform float uVelocity;
+
+  void mainUv(inout vec2 uv) {
+    uv.y += uVelocity * (uv.y - 0.5);
+  }
+`;
+
+class ScrollPullEffect extends Effect {
+  constructor() {
+    super("ScrollPullEffect", scrollPullFragmentShader, {
+      blendFunction: BlendFunction.NORMAL,
+      uniforms: new Map<string, THREE.Uniform>([["uVelocity", new THREE.Uniform(0)]]),
+    });
+  }
 }
 
-// Segunda cena — prova de que o scroll virtual carrega conteúdo real de
-// outra seção da página (aqui, um trecho de "O Método") na mesma cena
-// WebGL persistente, sem nenhuma seção HTML separada por baixo.
-function MethodPreviewText() {
-  return (
-    <group position={[0, SCENE_TWO_Y, 0]}>
-      <Text
-        position={[0, 0.9, 0]}
-        fontSize={0.09}
-        letterSpacing={0.25}
-        color="#c98a4b"
-        anchorX="center"
-        anchorY="middle"
-      >
-        O MÉTODO
-      </Text>
-      <Text
-        position={[0, 0.05, 0]}
-        fontSize={0.42}
-        lineHeight={1.05}
-        maxWidth={5.4}
-        textAlign="center"
-        color="#f2ede2"
-        anchorX="center"
-        anchorY="middle"
-        font="/fonts/big-shoulders-800.woff"
-      >
-        RAIZ É SOBRE{"\n"}FUNDAMENTO, NÃO ATALHO.
-      </Text>
-    </group>
-  );
-}
+const ScrollPull = wrapEffect(ScrollPullEffect);
 
-// Move a câmera ao longo do eixo Y conforme o progresso de scroll virtual
-// (0 a 1, fornecido pelo ScrollControls) — não existe altura de página
-// real aqui, é a câmera que percorre um "mundo" fixo onde cada cena tem
-// sua posição própria.
-function ScrollDrivenCamera() {
-  const scroll = useScroll();
-  const { camera } = useThree();
+// Le a velocidade calculada em ScrollDrivenCamera e alimenta dois efeitos
+// ao mesmo tempo: o puxão radial acima e a aberração cromática da lib
+// (separação de canais RGB), ambos crescendo com scroll rápido e
+// relaxando a zero em repouso — nenhum dos dois é uma distorção
+// permanente, só aparece durante o movimento.
+function ScrollVelocityFX({ timelineRef }: { timelineRef: RefObject<TimelineState> }) {
+  const pullRef = useRef<ScrollPullEffect>(null);
+  const chromaRef = useRef<ChromaticAberrationEffect>(null);
 
   useFrame(() => {
-    const offset = scroll.offset;
-    camera.position.y = -offset * WORLD_TRAVEL;
-    camera.lookAt(0, camera.position.y, 0);
+    const velocity = timelineRef.current.velocity;
+    if (pullRef.current) {
+      const pull = THREE.MathUtils.clamp(velocity * 0.55, -0.35, 0.35);
+      pullRef.current.uniforms.get("uVelocity")!.value = pull;
+    }
+    if (chromaRef.current) {
+      // radialModulation (mais forte nas bordas, quase nula no centro) so
+      // precisa ser ligado uma vez — a prop JSX pra isso tem um typing
+      // quebrado no pacote instalado, setar direto na instancia funciona.
+      chromaRef.current.radialModulation = true;
+      chromaRef.current.modulationOffset = 0.3;
+      const mag = THREE.MathUtils.clamp(Math.abs(velocity) * 0.012, 0, 0.01);
+      chromaRef.current.offset.set(mag, mag * 0.6);
+    }
+  });
+
+  return (
+    <>
+      <ScrollPull ref={pullRef} />
+      <ChromaticAberration ref={chromaRef} />
+    </>
+  );
+}
+
+// Percorre a curva de câmera definida por SECTIONS conforme o progresso de
+// scroll virtual (0 a 1, fornecido pelo ScrollControls). Cada seção tem seu
+// próprio keyframe de posição/lookAt/fov; a posição é amostrada de uma
+// CatmullRomCurve3 (não um lerp reto entre pontos), então quando seções
+// futuras tiverem enquadramentos fora do eixo Y puro, a câmera já percorre
+// uma trajetória suave em vez de virar direção bruscamente no keyframe.
+// O progresso também é escrito em timelineRef a cada frame, pra qualquer
+// outra seção da cena saber "o quanto estou em foco agora" sem precisar
+// escutar o scroll de novo.
+function ScrollDrivenCamera({
+  timelineRef,
+  focusPoint,
+}: {
+  timelineRef: RefObject<TimelineState>;
+  focusPoint: THREE.Vector3;
+}) {
+  const scroll = useScroll();
+  const { camera } = useThree();
+  const perspectiveCamera = camera as THREE.PerspectiveCamera;
+  const prevGlobal = useRef(0);
+
+  const curve = useMemo(
+    () =>
+      new THREE.CatmullRomCurve3(
+        SECTIONS.map((section) => section.camera.position),
+        false,
+        "catmullrom",
+        0.5,
+      ),
+    [],
+  );
+
+  useFrame((_, delta) => {
+    const global = scroll.offset;
+    const segment = global * (SECTION_COUNT - 1);
+    const index = THREE.MathUtils.clamp(Math.floor(segment), 0, SECTION_COUNT - 2);
+    const localT = segment - index;
+
+    timelineRef.current.global = global;
+    timelineRef.current.segment = segment;
+
+    // Derivada crua de global (unidades/segundo), suavizada por damp —
+    // sem o damp, um unico frame com delta pequeno faz a velocidade
+    // saltar pra um numero absurdo e o efeito de puxao pisca.
+    const rawVelocity = delta > 0 ? (global - prevGlobal.current) / delta : 0;
+    prevGlobal.current = global;
+    timelineRef.current.velocity = THREE.MathUtils.damp(
+      timelineRef.current.velocity,
+      rawVelocity,
+      6,
+      delta,
+    );
+
+    const u = SECTION_COUNT > 1 ? segment / (SECTION_COUNT - 1) : 0;
+    camera.position.copy(curve.getPoint(THREE.MathUtils.clamp(u, 0, 1)));
+
+    const from = SECTIONS[index].camera;
+    const to = SECTIONS[index + 1].camera;
+    // focusPoint fica no LabScene (nao local a este componente) porque
+    // outros efeitos ja precisaram do ponto de interesse da camera no
+    // passado — mutar em vez de trocar a referencia evita re-wiring.
+    focusPoint.lerpVectors(from.lookAt, to.lookAt, localT);
+    camera.lookAt(focusPoint);
+
+    perspectiveCamera.fov = THREE.MathUtils.lerp(from.fov, to.fov, localT);
+    perspectiveCamera.updateProjectionMatrix();
   });
 
   return null;
 }
 
+// Envolve o conteúdo de uma seção e anima sua entrada/saída (escala +
+// leve deslocamento vertical) conforme o progresso local dela na timeline
+// — em vez de simplesmente existir estática no mundo, a seção "chega" e
+// "sai" de cena, o tipo de detalhe que separa scrollytelling coreografado
+// de texto que só passa reto na frente da câmera.
+function SectionReveal({ index, children }: { index: number; children: ReactNode }) {
+  const groupRef = useRef<THREE.Group>(null);
+  const timelineRef = useTimeline();
+  const baseY = SECTIONS[index].camera.lookAt.y;
+
+  useFrame(() => {
+    const group = groupRef.current;
+    if (!group) return;
+    const rawFocus = sectionFocus(timelineRef.current.segment, index);
+    const focus = THREE.MathUtils.smoothstep(rawFocus, 0, 1);
+    group.scale.setScalar(THREE.MathUtils.lerp(0.85, 1, focus));
+    group.position.y = baseY + (1 - focus) * 0.4;
+  });
+
+  return <group ref={groupRef}>{children}</group>;
+}
+
 function LabScene() {
+  const timelineRef = useRef<TimelineState>({ global: 0, segment: 0, velocity: 0 });
+  const focusPoint = useMemo(() => new THREE.Vector3(), []);
+
   return (
-    <>
-      <ScrollDrivenCamera />
+    <TimelineContext.Provider value={timelineRef}>
+      <ScrollDrivenCamera timelineRef={timelineRef} focusPoint={focusPoint} />
+
+      {/* Tres camadas de profundidade real: cada uma segue a altura da
+          camera numa fracao diferente (depthMultiplier), entao a de fundo
+          "atrasa" e parece mais longe, a da frente "adianta" — nao e so
+          decoracao no mesmo plano, e parallax de verdade. */}
+      <PlateParticles count={55} depthMultiplier={0.5} zOffset={-6.5} scaleMultiplier={1.9} />
       <PlateParticles count={140} />
-      <HeroText />
-      <MethodPreviewText />
+      <PlateParticles count={22} depthMultiplier={1.3} zOffset={1.6} scaleMultiplier={0.55} />
+
+      <HeroBarbell />
+
+      {/* Reflexo de ambiente real no cromo das anilhas/barra — sem isso,
+          metalness alto em MeshStandardMaterial so aparece cinza-chapado,
+          porque nao ha nada pra refletir. background=false: contribui so
+          pra luz/reflexo, nao substitui o fundo carbon custom da cena. */}
+      <Environment preset="studio" background={false} environmentIntensity={0.55} />
+
+      {SECTIONS.map((section, i) => {
+        const Content = SECTION_CONTENT[i];
+        return (
+          <SectionReveal key={section.id} index={i}>
+            <Content sectionIndex={i} />
+          </SectionReveal>
+        );
+      })}
+
       <EffectComposer>
         <MouseDrivenDistortion />
+        <ScrollVelocityFX timelineRef={timelineRef} />
+        <Bloom
+          luminanceThreshold={0.32}
+          luminanceSmoothing={0.25}
+          intensity={0.55}
+          mipmapBlur
+          radius={0.65}
+        />
+        {/* Grading cinematografico sutil — leve perda de saturacao +
+            contraste, pra nao ficar com cara de render CG cru. */}
+        <BrightnessContrast brightness={-0.02} contrast={0.08} />
+        <HueSaturation hue={0} saturation={-0.06} />
         <Vignette eskil={false} offset={0.25} darkness={0.9} />
         <Noise premultiply blendFunction={BlendFunction.SOFT_LIGHT} opacity={0.12} />
       </EffectComposer>
-    </>
+    </TimelineContext.Provider>
   );
 }
 
@@ -235,14 +362,18 @@ export default function CinematicHero() {
     <div className="relative h-screen w-full bg-carbon">
       <Canvas
         dpr={[1, 2]}
-        gl={{ antialias: true }}
+        gl={{
+          antialias: true,
+          toneMapping: THREE.ACESFilmicToneMapping,
+          toneMappingExposure: 1.15,
+        }}
         camera={{ position: [0, 0, 7], fov: 30 }}
       >
         <color attach="background" args={["#151310"]} />
         <ambientLight intensity={0.6} />
         <directionalLight position={[2, 3, 4]} intensity={1.2} color="#fff3e0" />
         <pointLight position={[-2, -1.5, 1]} intensity={0.6} color="#d98a52" />
-        <ScrollControls pages={2} damping={0.2}>
+        <ScrollControls pages={SECTION_COUNT} damping={0.2}>
           <LabScene />
         </ScrollControls>
       </Canvas>
@@ -257,8 +388,61 @@ export default function CinematicHero() {
           Preparação física online para atletas competitivos, guiada por um
           campeão mundial de powerlifting.
         </p>
+
         <span>O MÉTODO</span>
         <h2>Raiz é sobre fundamento, não atalho.</h2>
+        <p>
+          Nasceu da experiência de Vinicius Gonçalves, campeão mundial de
+          powerlifting — construído sobre peso livre, biomecânica individual
+          e periodização real, nunca um template pronto.
+        </p>
+
+        <span>COMO FUNCIONA</span>
+        <h2>Do diagnóstico ao pódio</h2>
+        <ol>
+          <li>Avaliação inicial — diagnóstico biomecânico e histórico de treino.</li>
+          <li>
+            Periodização personalizada — blocos de treino desenhados pro seu
+            pico de forma.
+          </li>
+          <li>
+            Acompanhamento semanal — ajustes de carga e volume a distância,
+            toda semana.
+          </li>
+          <li>
+            Análise técnica por vídeo — correção de execução focada em
+            performance e segurança.
+          </li>
+        </ol>
+
+        <span>PROVA SOCIAL</span>
+        <h2>Resultado de quem compete</h2>
+        <ul>
+          <li>
+            &ldquo;Bati meu recorde pessoal no total depois de 6 meses de
+            acompanhamento.&rdquo; — Powerlifter, -83kg
+          </li>
+          <li>
+            &ldquo;Os ajustes semanais evitaram uma lesão que já tinha me
+            tirado de duas temporadas.&rdquo; — Levantamento olímpico
+          </li>
+          <li>
+            &ldquo;A análise de vídeo corrigiu um erro técnico que eu
+            carregava há anos.&rdquo; — Powerlifter, -93kg
+          </li>
+        </ul>
+
+        <span>PLANOS</span>
+        <h2>Vagas limitadas por ciclo</h2>
+        <p>Consultoria Individual — periodização e acompanhamento semanal completo.</p>
+        <p>
+          Consultoria + Vídeo — tudo do plano individual, com correção
+          técnica por vídeo.
+        </p>
+
+        <span>MÉTODO RAIZ — VINICIUS GONÇALVES</span>
+        <h2>Seu próximo recorde começa aqui.</h2>
+        <p>Aplicar para a consultoria</p>
       </div>
     </div>
   );

@@ -39,7 +39,21 @@ function useParticles(count: number): Particle[] {
   }, [count]);
 }
 
-export default function PlateParticles({ count = 140 }: { count?: number }) {
+export default function PlateParticles({
+  count = 140,
+  depthMultiplier = 1,
+  zOffset = 0,
+  scaleMultiplier = 1,
+}: {
+  count?: number;
+  /** fracao da altura da camera que esta camada acompanha — 1 = gruda na
+   *  camera (nunca fica pra tras), <1 = "atrasa" e le como mais distante,
+   *  >1 = "adianta" e le como mais perto. E isso que separa camadas de
+   *  fundo/meio/frente em vez de tudo se mover junto no mesmo plano. */
+  depthMultiplier?: number;
+  zOffset?: number;
+  scaleMultiplier?: number;
+}) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
   const geometry = usePlateGeometry(0.78, 0.28, 0.22);
   const faceTexture = usePlatePhotoTexture("/textures/plate-5kg.png");
@@ -66,20 +80,24 @@ export default function PlateParticles({ count = 140 }: { count?: number }) {
     const t = state.clock.elapsedTime;
     // O campo de partículas segue a altura atual da câmera — não fica
     // "preso" à Hero, então continua envolvendo o usuário em qualquer
-    // ponto do scroll virtual, não só na primeira cena.
-    const cameraY = camera.position.y;
+    // ponto do scroll virtual, não só na primeira cena. depthMultiplier
+    // < 1 faz essa camada "atrasar" em relação à câmera real (mouseWorldY
+    // abaixo continua usando a câmera de verdade) — a diferença entre as
+    // duas é o parallax.
+    const cameraY = camera.position.y * depthMultiplier;
+    const trueCameraY = camera.position.y;
     // Aproxima a posição do mouse (NDC) pro plano z=0 da cena, usando a
     // metade visível da viewport naquela distância — suficiente pra dar
     // sensação de profundidade sem precisar de raycasting de verdade.
     const mouseWorldX = mouseNdc.current.x * viewport.width * 0.5;
-    const mouseWorldY = cameraY + mouseNdc.current.y * viewport.height * 0.5;
+    const mouseWorldY = trueCameraY + mouseNdc.current.y * viewport.height * 0.5;
 
     for (let i = 0; i < particles.length; i++) {
       const p = particles[i];
       const angle = p.phase + t * p.speed;
       let x = Math.cos(angle) * p.radius;
       let y = cameraY + p.height + Math.sin(t * 0.2 + p.phase) * p.bob;
-      const z = Math.sin(angle) * p.radius * 0.55 - 2.2;
+      const z = Math.sin(angle) * p.radius * 0.55 - 2.2 + zOffset;
 
       const dx = x - mouseWorldX;
       const dy = y - mouseWorldY;
@@ -90,7 +108,7 @@ export default function PlateParticles({ count = 140 }: { count?: number }) {
 
       dummy.position.set(x, y, z);
       dummy.rotation.set(p.tilt, t * p.spin, p.tilt * 0.35);
-      dummy.scale.setScalar(p.scale);
+      dummy.scale.setScalar(p.scale * scaleMultiplier);
       dummy.updateMatrix();
       mesh.setMatrixAt(i, dummy.matrix);
     }

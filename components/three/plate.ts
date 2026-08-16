@@ -86,6 +86,32 @@ export function usePlatePhotoTexture(url: string) {
   return texture;
 }
 
+// Textura real da barra (foto), repetida ao redor da circunferência —
+// vende o brilho cromado e o serrilhado de verdade em vez de cor lisa.
+// Compartilhada entre o widget de canto (ScrollBarbell) e a barra central
+// da cena WebGL persistente (HeroBarbell).
+export function useBarTexture(url: string, repeatX: number, repeatY: number) {
+  const [texture, setTexture] = useState<THREE.Texture | null>(null);
+
+  useEffect(() => {
+    const loader = new THREE.TextureLoader();
+    let disposed = false;
+    loader.load(url, (loaded) => {
+      if (disposed) return;
+      loaded.wrapS = THREE.RepeatWrapping;
+      loaded.wrapT = THREE.RepeatWrapping;
+      loaded.repeat.set(repeatX, repeatY);
+      loaded.colorSpace = THREE.SRGBColorSpace;
+      setTexture(loaded);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [url, repeatX, repeatY]);
+
+  return texture;
+}
+
 export function usePlateMaterials(faceTexture: THREE.Texture | null) {
   return useMemo(
     () => [
